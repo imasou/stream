@@ -1,0 +1,106 @@
+// stream — entry point.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "compositor.h"
+#include "log.h"
+
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+
+bool g_verbose = false;
+
+static struct compositor g_comp;
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    g_comp.running = false;
+}
+
+static void usage(void)
+{
+    fputs("usage: stream [options]\n"
+          "  --backend=vulkan|xrender  renderer (default: vulkan, falls back to xrender)\n"
+          "  --no-vsync                present immediately: lowest latency, may tear\n"
+          "  --no-unredirect           always composite, even fullscreen windows\n"
+          "  --hold-ms=N               max ms to hold a frame for a WM transaction (default 50)\n"
+          "  --background=RRGGBB       colour when no wallpaper is set (default 202020)\n"
+          "  -v, --verbose             debug logging\n"
+          "  -h, --help                this help\n",
+          stderr);
+}
+
+static bool starts_with(const char *s, const char *prefix, const char **rest)
+{
+    size_t n = strlen(prefix);
+    if (strncmp(s, prefix, n) != 0)
+        return false;
+    *rest = s + n;
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    struct options *opts = &g_comp.opts;
+    *opts = (struct options){
+        .backend = BACKEND_VULKAN,
+        .unredirect_fullscreen = true,
+        .vsync = true,
+        .hold_ms = 50,
+        .background = 0x202020,
+    };
+    const char *env = getenv("STREAM_BACKEND");
+    if (env && strcmp(env, "xrender") == 0)
+        opts->backend = BACKEND_XRENDER;
+
+    for (int i = 1; i < argc; ++i) {
+        const char *a = argv[i], *v = NULL;
+        if (starts_with(a, "--backend=", &v)) {
+            if (strcmp(v, "vulkan") == 0)
+                opts->backend = BACKEND_VULKAN;
+            else if (strcmp(v, "xrender") == 0)
+                opts->backend = BACKEND_XRENDER;
+            else {
+                usage();
+                return 2;
+            }
+        } else if (strcmp(a, "--no-vsync") == 0) {
+            opts->vsync = false;
+        } else if (strcmp(a, "--vsync") == 0) {
+            opts->vsync = true;
+        } else if (strcmp(a, "--no-unredirect") == 0) {
+            opts->unredirect_fullscreen = false;
+        } else if (starts_with(a, "--hold-ms=", &v)) {
+            opts->hold_ms = atoi(v);
+        } else if (starts_with(a, "--background=", &v)) {
+            opts->background = (uint32_t)strtoul(v, NULL, 16);
+        } else if (strcmp(a, "-v") == 0 || strcmp(a, "--verbose") == 0) {
+            g_verbose = true;
+        } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            usage();
+            return 0;
+        } else {
+            usage();
+            return 2;
+        }
+    }
+
+    g_comp.argc = argc;
+    g_comp.argv = calloc((size_t)argc + 2, sizeof *g_comp.argv);
+    if (!g_comp.argv)
+        return 1;
+    memcpy(g_comp.argv, argv, (size_t)argc * sizeof *argv);
+
+    struct sigaction sa = {0};
+    sa.sa_handler = on_signal;              // no SA_RESTART: poll() must return EINTR
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+
+    bool ok = compositor_init(&g_comp);
+    if (ok)
+        compositor_run(&g_comp);
+    compositor_finish(&g_comp);
+    return ok ? 0 : 1;
+}

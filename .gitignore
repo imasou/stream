@@ -1,0 +1,9 @@
+/stream
+/build/
+*.o
+*.d
+*~
+*.swp
+
+# Internal notes
+handoff.md
