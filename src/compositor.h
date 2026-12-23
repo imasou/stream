@@ -65,20 +65,24 @@ struct compositor;
 // Optional hooks may be NULL.
 struct backend {
     const char *name;
+    int wake_fd;                        // eventfd that wakes the main loop, or -1
     bool (*init)(struct backend *b, struct compositor *comp);
     void (*destroy)(struct backend *b);
     void (*bind)(struct backend *b, struct window *w);
     void (*release)(struct backend *b, struct window *w);
     // Paint `stack` (bottom→top, mapped & on-screen only). `damage` is a
     // server-side region in screen coordinates; backends may repaint more.
-    void (*paint)(struct backend *b, struct window **stack, size_t n, xcb_xfixes_region_t damage);
+    // Returns false if the frame was lost: the core keeps the damage and
+    // paints again.
+    bool (*paint)(struct backend *b, struct window **stack, size_t n, xcb_xfixes_region_t damage);
     // Root size, overlay window or wallpaper changed: (re)create output.
     void (*output_changed)(struct backend *b);
     // The overlay is about to be destroyed (fullscreen unredirect): drop
     // everything that targets it. output_changed() follows on re-redirect.
     void (*output_released)(struct backend *b);
-    // A frame is still being presented: the core waits (and accumulates
-    // damage) instead of painting.
+    // The next frame can't be painted yet (e.g. one is still being
+    // presented): the core waits (and accumulates damage) instead of
+    // painting. Signal `wake_fd` or cause an X event when that changes.
     bool (*busy)(struct backend *b);
     // Extension (XGE) events, e.g. Present completion.
     void (*handle_generic)(struct backend *b, xcb_ge_generic_event_t *ev);

@@ -20,7 +20,8 @@ alongside it.
 - **Two backends**
   - `vulkan` (default): window pixmaps are shared with the GPU through
     DRI3/dma-buf and copied on the GPU when they change; pixels never pass
-    through the CPU. Wallpaper supported.
+    through the CPU. With NVIDIA's proprietary driver, X copies windows into
+    stream's own buffers instead of sharing them directly. Wallpaper supported.
     FIFO (vsync) or immediate (`--no-vsync`) presentation.
   - `xrender`: fully server-side, clipped to damage. Used automatically
     when Vulkan/DRI3 is unavailable. Vsync through the Present extension
@@ -59,7 +60,9 @@ make
 | `-v` | debug logging |
 
 For debugging, `STREAM_VK_VALIDATION=1` enables the Khronos validation layer
-and `STREAM_VK_FORCE_COPY=1` disables direct import of window buffers.
+and `STREAM_VK_FORCE_COPY` overrides how windows reach the GPU: `1` never
+reads X's buffers directly (the default with NVIDIA's proprietary driver), `0`
+reads them directly where possible (the default elsewhere).
 
 In a session script, start stream before (or after) the WM — order does not
 matter:
@@ -98,24 +101,28 @@ are met on real hardware, not only in the headless test suite.
 |---|-----------|--------|
 | 1 | Stable Vulkan backend on NVIDIA | In progress |
 | 2 | Tear-free XRender on NVIDIA | Planned |
-| 3 | Hardware validation | Planned |
-| 4 | Lower latency and GPU cost | Planned |
+| 3 | Lower GPU cost | Planned |
+| 4 | Optional effects | Planned |
+| 5 | Hardware validation | Planned |
+| 6 | Guix package | Planned |
 
 ### 1. Stable Vulkan backend on NVIDIA
 
 Earlier bare-metal sessions hit GPU memory faults (Xid 13) that froze the
-screen, and the bar was drawn more than once. One short session has since run
-without faults. The cause is not confirmed; importing X's buffers directly is
-the main suspect.
+screen, and the bar was drawn more than once. Later short sessions ran without
+faults but stalled for about two refreshes per frame. The cause of the faults
+is not confirmed; importing X's buffers directly is the main suspect.
 
 - [x] Synchronise with the X driver through dma-buf sync files
 - [x] Restart with XRender when the GPU stops responding (simulated only)
-- [ ] Compare direct import with the copy path (`STREAM_VK_FORCE_COPY=1`)
-- [ ] Fix direct import, or use the copy path by default on NVIDIA
+- [x] Use the copy path by default with NVIDIA's proprietary driver
+- [x] Wait for the GPU and for presentation without blocking the event loop
+- [ ] Confirm both on NVIDIA hardware
 - [ ] Find and fix the duplicated bar
+- [ ] Synchronise with X through explicit fences, then re-evaluate direct import
 
 **Exit criteria:** repeated long sessions with WebGL, games and window resizing
-show no GPU faults, freezes or duplicated windows.
+show no GPU faults, freezes, stalls or duplicated windows.
 
 ### 2. Tear-free XRender on NVIDIA
 
@@ -128,24 +135,42 @@ on NVIDIA.
 **Exit criteria:** no visible tearing with XRender, or the workaround is
 documented.
 
-### 3. Hardware validation
+### 3. Lower GPU cost
+
+- [ ] Redraw only damaged areas in the Vulkan backend
+- [ ] Skip windows hidden behind opaque ones
+- [ ] Replace the copy path's X round trip with explicit GPU sync
+
+**Exit criteria:** each change shows a measured improvement and no regressions
+in the test suite.
+
+### 4. Optional effects
+
+Off by default and controlled by window properties, so any window manager or
+script can use them.
+
+- [ ] Opacity (`_NET_WM_WINDOW_OPACITY`) and rounded corners
+- [ ] Shadows, dimming and a custom shader option
+- [ ] Animated layout changes, opening and closing
+- [ ] Background blur (Vulkan only)
+
+**Exit criteria:** each effect is documented, and costs nothing when unused.
+
+### 5. Hardware validation
 
 - [ ] Fullscreen games bypass compositing (`_NET_WM_BYPASS_COMPOSITOR`)
 - [ ] Several physical monitors, including mixed refresh rates
+- [ ] Vsync per monitor instead of following a single one
 - [ ] AMD and Intel GPUs
 
 **Exit criteria:** each configuration is tested and its limitations documented.
 
-### 4. Lower latency and GPU cost
+### 6. Guix package
 
-- [ ] Wait for Vulkan presentation without blocking the event loop
-- [ ] Replace the copy path's X round trip with explicit GPU sync
-- [ ] Redraw only damaged areas in the Vulkan backend
-- [ ] Skip windows hidden behind opaque ones
-- [ ] Vsync per monitor instead of following a single one
+- [ ] `guix.scm` that builds the shaders from source
+- [ ] Tagged releases
 
-**Exit criteria:** each change shows a measured improvement and no regressions
-in the test suite.
+**Exit criteria:** `guix build -f guix.scm` succeeds from a clean checkout.
 
 ## License
 

@@ -7,6 +7,10 @@
 // path"). Each frame draws one push-constant quad per window into the
 // overlay's swapchain. FIFO presentation (tear-free); one frame in flight.
 //
+// Waiting for the GPU and for a free swapchain image can take several
+// refreshes, so a helper thread (the "pacer") does it: the main thread never
+// sleeps in the driver while painting and keeps following X events.
+//
 // Requires DRI3 >= 1.2 and the device extensions VK_EXT_external_memory_dma_buf
 // and VK_EXT_image_drm_format_modifier. If anything is missing, init() fails
 // and the compositor falls back to XRender.
@@ -21,10 +25,14 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_xcb.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/dma-buf.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -40,6 +48,8 @@
 #define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
 #define TEXTURE_FORMAT VK_FORMAT_B8G8R8A8_UNORM     // X's 24/32-bit layout
 #define MAX_WINDOWS 2048
+#define FENCE_TIMEOUT_NS 2000000000ull              // a faulted GPU never signals
+#define ACQUIRE_SLICE_NS 20000000ull                // how fast the pacer notices a stop request
 
 static void *xmalloc(size_t n)
 {
@@ -72,12 +82,34 @@ struct texture {
     VkDeviceMemory memory;
     VkImageView view;
     VkDescriptorSet set;
+
+    struct texture *next;               // in vulkan.retired
 };
 
 struct frame {
     VkImageView view;
     VkFramebuffer framebuffer;
     VkSemaphore render_done;
+};
+
+// The pacer owns the swapchain, `image_ready` and the frame fences while it is
+// PACER_WAITING; the main thread owns them in every other state.
+enum pacer_state {
+    PACER_IDLE,                         // no image acquired
+    PACER_WAITING,                      // the thread waits for fences and an image
+    PACER_DONE,                         // `result` is set; `image` too if it succeeded
+};
+
+struct pacer {
+    pthread_t thread;
+    bool started;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    enum pacer_state state;
+    bool stop, quit;
+    VkResult result;
+    const char *what;                   // the step that `result` is about
+    uint32_t image;
 };
 
 struct vulkan {
@@ -118,6 +150,9 @@ struct vulkan {
     VkSemaphore copy_export;            // exported as a sync file
     bool copy_pending;
     bool failed;
+    bool copy_path;                     // never read X's buffers directly
+    struct texture *retired;            // released, but the GPU may still use them
+    struct pacer pacer;
     VkSemaphore *import_sems;           // X write fences, reused every frame
     size_t n_import_sems;
     bool has_sync_fd;
@@ -146,10 +181,142 @@ static bool wait_fence(struct vulkan *v, VkFence fence)
 {
     if (v->failed)
         return false;
-    VkResult r = vkWaitForFences(v->dev, 1, &fence, VK_TRUE, 2000000000ull);
+    VkResult r = vkWaitForFences(v->dev, 1, &fence, VK_TRUE, FENCE_TIMEOUT_NS);
     if (r != VK_SUCCESS)
         fail(v, "fence wait", r);
     return r == VK_SUCCESS;
+}
+
+// ------------------------------------------------------------------- pacer
+
+static bool acquired(VkResult r) { return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR; }
+
+// Runs on the pacer thread.
+static VkResult pacer_wait(struct vulkan *v, uint32_t *image, const char **what)
+{
+    struct pacer *p = &v->pacer;
+    const VkFence fences[2] = {v->in_flight, v->copy_fence};
+    *what = "fence wait";
+    VkResult r = vkWaitForFences(v->dev, 2, fences, VK_TRUE, FENCE_TIMEOUT_NS);
+    if (r != VK_SUCCESS)
+        return r;
+
+    // In slices: X may withhold images for long (screen off), and the main
+    // thread must still be able to take the swapchain back.
+    *what = "acquire";
+    for (;;) {
+        r = vkAcquireNextImageKHR(v->dev, v->swapchain, ACQUIRE_SLICE_NS, v->image_ready, VK_NULL_HANDLE, image);
+        if (r != VK_TIMEOUT && r != VK_NOT_READY)
+            return r;
+        pthread_mutex_lock(&p->lock);
+        bool stop = p->stop;
+        pthread_mutex_unlock(&p->lock);
+        if (stop)
+            return r;
+    }
+}
+
+static void *pacer_main(void *arg)
+{
+    struct vulkan *v = arg;
+    struct pacer *p = &v->pacer;
+    pthread_mutex_lock(&p->lock);
+    for (;;) {
+        while (p->state != PACER_WAITING && !p->quit)
+            pthread_cond_wait(&p->cond, &p->lock);
+        if (p->quit)
+            break;
+        pthread_mutex_unlock(&p->lock);
+
+        uint32_t image = 0;
+        const char *what;
+        VkResult r = pacer_wait(v, &image, &what);
+
+        pthread_mutex_lock(&p->lock);
+        p->result = r;
+        p->what = what;
+        p->image = image;
+        p->state = PACER_DONE;
+        pthread_cond_broadcast(&p->cond);
+        // Also wakes the main loop for X events that the driver's own
+        // requests on this connection moved into xcb's queue meanwhile.
+        eventfd_write(v->base.wake_fd, 1);
+    }
+    pthread_mutex_unlock(&p->lock);
+    return NULL;
+}
+
+static bool pacer_init(struct vulkan *v)
+{
+    struct pacer *p = &v->pacer;
+    v->base.wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (v->base.wake_fd < 0) {
+        log_error("vulkan: eventfd: %s", strerror(errno));
+        return false;
+    }
+    pthread_mutex_init(&p->lock, NULL);
+    pthread_cond_init(&p->cond, NULL);
+    // Signals must interrupt poll() in the main thread, not this one.
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    int err = pthread_create(&p->thread, NULL, pacer_main, v);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (err) {
+        log_error("vulkan: cannot start the pacer thread: %s", strerror(err));
+        return false;
+    }
+    p->started = true;
+    return true;
+}
+
+static enum pacer_state pacer_state(struct vulkan *v)
+{
+    pthread_mutex_lock(&v->pacer.lock);
+    enum pacer_state s = v->pacer.state;
+    pthread_mutex_unlock(&v->pacer.lock);
+    return s;
+}
+
+// Start getting the next image (the main thread owns the swapchain).
+static void pacer_start(struct vulkan *v)
+{
+    struct pacer *p = &v->pacer;
+    pthread_mutex_lock(&p->lock);
+    p->state = PACER_WAITING;
+    pthread_cond_broadcast(&p->cond);
+    pthread_mutex_unlock(&p->lock);
+}
+
+// Take the swapchain back from the thread; an image it got stays acquired.
+static void pacer_stop(struct vulkan *v)
+{
+    struct pacer *p = &v->pacer;
+    if (!p->started)
+        return;
+    pthread_mutex_lock(&p->lock);
+    p->stop = true;
+    while (p->state == PACER_WAITING)
+        pthread_cond_wait(&p->cond, &p->lock);
+    p->stop = false;
+    pthread_mutex_unlock(&p->lock);
+}
+
+static void pacer_finish(struct vulkan *v)
+{
+    struct pacer *p = &v->pacer;
+    if (p->started) {
+        pacer_stop(v);
+        pthread_mutex_lock(&p->lock);
+        p->quit = true;
+        pthread_cond_broadcast(&p->cond);
+        pthread_mutex_unlock(&p->lock);
+        pthread_join(p->thread, NULL);
+        p->started = false;
+    }
+    if (v->base.wake_fd >= 0)
+        close(v->base.wake_fd);
+    v->base.wake_fd = -1;
 }
 
 // ------------------------------------------------------------------- setup
@@ -224,6 +391,20 @@ static bool sync_fd_supported(VkPhysicalDevice d)
     return (sp.externalSemaphoreFeatures & both) == both;
 }
 
+// Windows are read directly from X's buffers where that is reliable. With
+// NVIDIA's own driver it is the suspected cause of GPU faults (Xid 13), so X
+// copies windows into our buffers there. STREAM_VK_FORCE_COPY=1 or =0 overrides.
+static bool prefer_copy_path(VkPhysicalDevice d)
+{
+    const char *env = getenv("STREAM_VK_FORCE_COPY");
+    if (env)
+        return strcmp(env, "0") != 0;
+    VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+    vkGetPhysicalDeviceProperties2(d, &props);
+    return driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+}
+
 static bool pick_device(struct vulkan *v)
 {
     uint32_t n = 0;
@@ -257,7 +438,9 @@ static bool pick_device(struct vulkan *v)
                                  sync_fd_supported(devs[d]);
                 VkPhysicalDeviceProperties props;
                 vkGetPhysicalDeviceProperties(devs[d], &props);
-                log_info("vulkan: using %s", props.deviceName);
+                v->copy_path = prefer_copy_path(devs[d]);
+                log_info("vulkan: using %s, %s", props.deviceName,
+                         v->copy_path ? "copy path" : "direct import where possible");
                 found = true;
             }
             free(qs);
@@ -646,8 +829,21 @@ static bool create_swapchain(struct vulkan *v)
     return true;
 }
 
+// The device must be idle.
 static void destroy_swapchain(struct vulkan *v)
 {
+    pacer_stop(v);
+    if (v->pacer.state == PACER_DONE && acquired(v->pacer.result)) {
+        // The image is never drawn, so nothing waits for its semaphore, and
+        // a pending semaphore can't be used to acquire again: replace it.
+        VkSemaphoreCreateInfo sem = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        vkDestroySemaphore(v->dev, v->image_ready, NULL);
+        v->image_ready = VK_NULL_HANDLE;
+        VkResult r = vkCreateSemaphore(v->dev, &sem, NULL, &v->image_ready);
+        if (r != VK_SUCCESS)
+            fail(v, "semaphore creation", r);
+    }
+    v->pacer.state = PACER_IDLE;
     for (uint32_t i = 0; i < v->n_frames; ++i) {
         vkDestroyFramebuffer(v->dev, v->frames[i].framebuffer, NULL);
         vkDestroyImageView(v->dev, v->frames[i].view, NULL);
@@ -663,6 +859,7 @@ static void destroy_swapchain(struct vulkan *v)
 
 static void recreate_swapchain(struct vulkan *v)
 {
+    pacer_stop(v);
     vkDeviceWaitIdle(v->dev);
     destroy_swapchain(v);
     create_swapchain(v);
@@ -1009,6 +1206,17 @@ static void destroy_texture(struct vulkan *v, struct texture *t)
     *t = (struct texture){.dmabuf = -1, .fresh = true};
 }
 
+// Free textures of released windows. Every submission must have completed.
+static void free_retired(struct vulkan *v)
+{
+    while (v->retired) {
+        struct texture *t = v->retired;
+        v->retired = t->next;
+        destroy_texture(v, t);
+        free(t);
+    }
+}
+
 // Copy path: blit the damaged parts of each window into its shadow, then
 // wait until X has executed the copies before the GPU reads them.
 static void update_shadows(struct vulkan *v, struct window **all, size_t n, xcb_xfixes_region_t damage)
@@ -1212,22 +1420,12 @@ static void copy_changed(struct vulkan *v, struct window **all, size_t n)
 
 // ------------------------------------------------------------------- frame
 
-// Returns false if the swapchain had to be recreated and the frame retried.
+// Draw into the image the pacer acquired. Returns false if the frame did not
+// reach the screen because the swapchain had to be recreated.
 static bool draw_frame(struct vulkan *v, struct window **all, size_t n)
 {
-    if (v->failed || !v->swapchain || !wait_fence(v, v->in_flight))
-        return true;
-
-    uint32_t idx = 0;
-    VkResult r = vkAcquireNextImageKHR(v->dev, v->swapchain, UINT64_MAX, v->image_ready, VK_NULL_HANDLE, &idx);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        recreate_swapchain(v);
-        return false;
-    }
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
-        fail(v, "acquire", r);
-        return true;
-    }
+    const uint32_t idx = v->pacer.image;
+    VkResult r;
     vkResetFences(v->dev, 1, &v->in_flight);
 
     vkResetCommandBuffer(v->cmd, 0);
@@ -1305,10 +1503,15 @@ static bool draw_frame(struct vulkan *v, struct window **all, size_t n)
         .pImageIndices = &idx,
     };
     r = vkQueuePresentKHR(v->queue, &pi);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
+    v->pacer.state = PACER_IDLE;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
         recreate_swapchain(v);
-    else if (r != VK_SUCCESS)
+        return r == VK_SUBOPTIMAL_KHR;      // suboptimal frames are still shown
+    }
+    if (r != VK_SUCCESS)
         fail(v, "present", r);
+    else
+        pacer_start(v);                     // the next image, ahead of time
     return true;
 }
 
@@ -1340,7 +1543,7 @@ static bool vk_init(struct backend *b, struct compositor *comp)
     v->comp = comp;
     v->c = comp->conn;
     if (!(check_dri3(v) && create_instance(v) && create_surface(v) && pick_device(v) && create_device(v) &&
-          create_static_objects(v) && create_swapchain(v)))
+          create_static_objects(v) && create_swapchain(v) && pacer_init(v)))
         return false;
     bind_wallpaper(v);
     return true;
@@ -1351,11 +1554,7 @@ static void vk_bind(struct backend *b, struct window *w)
     struct vulkan *v = (struct vulkan *)b;
     struct texture *t = xmalloc(sizeof *t);
     *t = (struct texture){.dmabuf = -1, .fresh = true};
-    // Diagnostic: STREAM_VK_FORCE_COPY=1 never reads X's buffers directly.
-    static int force_copy = -1;
-    if (force_copy < 0)
-        force_copy = getenv("STREAM_VK_FORCE_COPY") != NULL;
-    bool ok = !force_copy && import(v, w, t);
+    bool ok = !v->copy_path && import(v, w, t);
     if (!ok) {
         destroy_texture(v, t);
         ok = create_shadow(v, w, t);
@@ -1379,17 +1578,44 @@ static void vk_release(struct backend *b, struct window *w)
     if (!t)
         return;
     w->backend_data = NULL;
-    if (!wait_fence(v, v->in_flight) || !wait_fence(v, v->copy_fence))
-        return;                             // may still be in use; the restart frees it
-    destroy_texture(v, t);
-    free(t);
+    t->next = v->retired;                   // the last frame may still be using it
+    v->retired = t;
 }
 
-static void vk_paint(struct backend *b, struct window **stack, size_t n, xcb_xfixes_region_t damage)
+static bool vk_busy(struct backend *b)
 {
     struct vulkan *v = (struct vulkan *)b;
-    if (v->failed)
-        return;
+    if (v->failed || !v->swapchain)
+        return false;                       // paint() has nothing to wait for
+    switch (pacer_state(v)) {
+    case PACER_IDLE:
+        pacer_start(v);
+        return true;
+    case PACER_WAITING:
+        return true;
+    case PACER_DONE:
+        break;
+    }
+    if (acquired(v->pacer.result))
+        return false;
+    if (v->pacer.result == VK_ERROR_OUT_OF_DATE_KHR) {
+        recreate_swapchain(v);
+        if (v->swapchain)
+            pacer_start(v);
+        return v->swapchain != VK_NULL_HANDLE;
+    }
+    fail(v, v->pacer.what, v->pacer.result);
+    return false;
+}
+
+static bool vk_paint(struct backend *b, struct window **stack, size_t n, xcb_xfixes_region_t damage)
+{
+    struct vulkan *v = (struct vulkan *)b;
+    if (v->failed || !v->swapchain)
+        return true;
+    // busy() said no, so the pacer is done: it has waited for the fences of
+    // the previous frame and holds an image for this one.
+    free_retired(v);
     struct window **all = xmalloc((n + 1) * sizeof *all);  // wallpaper first, then windows
     size_t n_all = 0;
     if (v->wallpaper.backend_data)
@@ -1399,9 +1625,7 @@ static void vk_paint(struct backend *b, struct window **stack, size_t n, xcb_xfi
 
     update_shadows(v, all, n_all, damage);
     copy_changed(v, all, n_all);
-    for (int attempt = 0; attempt < 2; ++attempt)
-        if (draw_frame(v, all, n_all))
-            break;
+    bool shown = v->failed || draw_frame(v, all, n_all);
     free(all);
     if (v->copy_pending && !v->failed) {
         // The frame wasn't submitted: consume the copy's signal anyway
@@ -1416,13 +1640,16 @@ static void vk_paint(struct backend *b, struct window **stack, size_t n, xcb_xfi
         vkQueueSubmit(v->queue, 1, &si, VK_NULL_HANDLE);
         v->copy_pending = false;
     }
+    return shown;
 }
 
 static void vk_output_released(struct backend *b)
 {
     struct vulkan *v = (struct vulkan *)b;
+    pacer_stop(v);
     vkDeviceWaitIdle(v->dev);
     vk_release(b, &v->wallpaper);
+    free_retired(v);
     destroy_swapchain(v);
     vkDestroySurfaceKHR(v->instance, v->surface, NULL);
     v->surface = VK_NULL_HANDLE;
@@ -1446,13 +1673,16 @@ static bool vk_failed(struct backend *b) { return ((struct vulkan *)b)->failed; 
 static void vk_destroy(struct backend *b)
 {
     struct vulkan *v = (struct vulkan *)b;
-    if (v->dev)
+    pacer_finish(v);
+    if (v->dev) {
+        vkDeviceWaitIdle(v->dev);
         vk_release(b, &v->wallpaper);
+        free_retired(v);
+    }
     for (int d = 0; d < 256; ++d)
         if (v->copy_gcs[d])
             xcb_free_gc(v->c, v->copy_gcs[d]);
     if (v->dev) {
-        vkDeviceWaitIdle(v->dev);
         destroy_swapchain(v);
         vkDestroyFence(v->dev, v->in_flight, NULL);
         vkDestroyFence(v->dev, v->copy_fence, NULL);
@@ -1484,11 +1714,13 @@ struct backend *vulkan_backend_create(void)
     struct vulkan *v = xmalloc(sizeof *v);
     v->base = (struct backend){
         .name = "vulkan",
+        .wake_fd = -1,
         .init = vk_init,
         .destroy = vk_destroy,
         .bind = vk_bind,
         .release = vk_release,
         .paint = vk_paint,
+        .busy = vk_busy,
         .output_changed = vk_output_changed,
         .output_released = vk_output_released,
         .failed = vk_failed,
