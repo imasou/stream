@@ -26,3 +26,25 @@ The X server needs the Composite, DAMAGE, XFIXES and RENDER extensions
 (standard on Xlibre and X.Org). The Vulkan backend additionally needs DRI3
 1.2 and a driver with `VK_EXT_external_memory_dma_buf` and
 `VK_EXT_image_drm_format_modifier`.
+
+## GNU Guix
+
+This repository is a Guix channel. Add it to `~/.config/guix/channels.scm`
+(or your own channels file) and run `guix pull`:
+
+```scheme
+(cons (channel
+        (name 'stream)
+        (url "https://github.com/imasou/stream")
+        (branch "main"))
+      %default-channels)
+```
+
+The `stream` package is then available like any other, for example in the
+`packages` field of a Guix System or Guix Home configuration:
+
+```scheme
+(use-modules (stream-package))   ; provides the variable `stream'
+```
+
+From a checkout, `guix build -f guix.scm` builds it without the channel.
