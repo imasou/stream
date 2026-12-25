@@ -29,22 +29,6 @@ The X server needs the Composite, DAMAGE, XFIXES and RENDER extensions
 
 ## GNU Guix
 
-This repository is a Guix channel. Add it to `~/.config/guix/channels.scm`
-(or your own channels file) and run `guix pull`:
-
-```scheme
-(cons (channel
-        (name 'stream)
-        (url "https://github.com/imasou/stream")
-        (branch "main"))
-      %default-channels)
-```
-
-The `stream` package is then available like any other, for example in the
-`packages` field of a Guix System or Guix Home configuration:
-
-```scheme
-(use-modules (stream-package))   ; provides the variable `stream'
-```
-
-From a checkout, `guix build -f guix.scm` builds it without the channel.
+The [guix-channel](https://github.com/imasou/guix-channel) repository has a
+`stream` package and describes how to use it. To build a checkout instead, run
+`guix shell -D stream -- make CC=gcc`.
