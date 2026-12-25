@@ -5,7 +5,7 @@
 
 CC       ?= cc
 CFLAGS   ?= -O2 -g
-CFLAGS   += -std=c17 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers -MMD -MP
+CFLAGS   += -std=c17 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers -pthread -MMD -MP
 PKGS      = xcb xcb-composite xcb-damage xcb-xfixes xcb-render xcb-renderutil xcb-shape xcb-dri3 xcb-present xcb-randr vulkan
 CPPFLAGS += $(shell pkg-config --cflags $(PKGS))
 LDLIBS   += $(shell pkg-config --libs $(PKGS))

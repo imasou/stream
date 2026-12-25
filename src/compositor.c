@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
 static xcb_atom_t intern(xcb_connection_t *c, const char *name)
@@ -764,6 +765,7 @@ static void fall_back_to_xrender(struct compositor *c)
 static void paint(struct compositor *c)
 {
     const int64_t start = now_ms();
+    bool shown = true;
     if (c->redirected) {
         struct window **visible = malloc((c->n_stack ? c->n_stack : 1) * sizeof *visible);
         if (!visible) {
@@ -776,15 +778,17 @@ static void paint(struct compositor *c)
             if (w->mapped && w->pixmap && on_screen(w, c->width, c->height))
                 visible[n++] = w;
         }
-        c->backend->paint(c->backend, visible, n, c->damage);
+        shown = c->backend->paint(c->backend, visible, n, c->damage);
         for (size_t i = 0; i < n; ++i)
             visible[i]->content_changed = false;
         free(visible);
         if (c->backend->failed && c->backend->failed(c->backend))
             fall_back_to_xrender(c);
     }
-    xcb_xfixes_set_region(c->conn, c->damage, 0, NULL);
-    c->has_damage = false;
+    if (shown) {
+        xcb_xfixes_set_region(c->conn, c->damage, 0, NULL);
+        c->has_damage = false;
+    }
     xcb_flush(c->conn);
 
     // Diagnostics: a frame that blocks this long stalls every window update.
@@ -795,7 +799,11 @@ static void paint(struct compositor *c)
 
 void compositor_run(struct compositor *c)
 {
-    struct pollfd pfd = {xcb_get_file_descriptor(c->conn), POLLIN, 0};
+    // poll() ignores negative descriptors (backends without one).
+    struct pollfd pfds[2] = {
+        {.fd = xcb_get_file_descriptor(c->conn), .events = POLLIN},
+        {.fd = c->backend->wake_fd, .events = POLLIN},
+    };
 
     while (c->running) {
         xcb_generic_event_t *ev;
@@ -826,9 +834,14 @@ void compositor_run(struct compositor *c)
         } else if (busy) {
             timeout = 50;                   // completion normally wakes us first
         }
-        if (poll(&pfd, 1, timeout) < 0 && errno != EINTR) {
+        int ready = poll(pfds, 2, timeout);
+        if (ready < 0 && errno != EINTR) {
             log_error("poll: %s", strerror(errno));
             break;
+        }
+        if (ready > 0 && (pfds[1].revents & POLLIN)) {
+            eventfd_t n;
+            eventfd_read(pfds[1].fd, &n);
         }
     }
 }

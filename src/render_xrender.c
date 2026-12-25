@@ -196,7 +196,7 @@ static void xr_release(struct backend *b, struct window *w)
     w->backend_data = NULL;
 }
 
-static void xr_paint(struct backend *b, struct window **stack, size_t n, xcb_xfixes_region_t damage)
+static bool xr_paint(struct backend *b, struct window **stack, size_t n, xcb_xfixes_region_t damage)
 {
     struct xrender *x = (struct xrender *)b;
     const uint16_t sw = (uint16_t)x->comp->width, sh = (uint16_t)x->comp->height;
@@ -227,13 +227,14 @@ static void xr_paint(struct backend *b, struct window **stack, size_t n, xcb_xfi
                            XCB_NONE, XCB_NONE, XCB_PRESENT_OPTION_COPY, 0, 1, 0, 0, NULL);
         x->in_flight = true;
         x->sent = now_ms();
-        return;
+        return true;
     }
 
     // Double buffering: only the finished frame reaches the screen.
     xcb_xfixes_set_picture_clip_region(x->c, x->overlay_pict, damage, 0, 0);
     xcb_render_composite(x->c, XCB_RENDER_PICT_OP_SRC, x->back_pict, XCB_NONE, x->overlay_pict, 0, 0, 0, 0, 0, 0,
                          sw, sh);
+    return true;
 }
 
 static void xr_output_changed(struct backend *b)
@@ -254,6 +255,7 @@ struct backend *xrender_backend_create(void)
     }
     x->base = (struct backend){
         .name = "xrender",
+        .wake_fd = -1,
         .init = xr_init,
         .destroy = xr_destroy,
         .bind = xr_bind,
