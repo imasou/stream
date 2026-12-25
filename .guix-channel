@@ -1,4 +1,0 @@
-;; Lets Guix use this repository as a channel.
-(channel
-  (version 0)
-  (directory ".guix/modules"))
