@@ -13,7 +13,9 @@ alongside it.
 ## Features
 
 - **Works with any WM** — tracks the real X window tree (map, configure,
-  stacking, damage); no WM cooperation required.
+  stacking, damage); no WM cooperation required. Shaped windows are drawn
+  inside their outline (XRender only; the Vulkan backend draws them as
+  rectangles).
 - **Damage-driven and event-driven** — sleeps in `poll()` until something
   changes, then repaints only the damaged region. No busy loop, no fixed
   frame timer.
@@ -32,9 +34,9 @@ alongside it.
   window covering a monitor that sets `_NET_WM_BYPASS_COMPOSITOR` (games), is
   scanned out directly: zero compositing cost. Works per monitor (RandR 1.5).
 - **Frame-perfect layout changes** — while a WM marks a layout transaction
-  (see below), or while a resized window hasn't redrawn yet, stream keeps
+  (see below), or until a resized window first draws again, stream keeps
   showing the previous frame (bounded by `--hold-ms`), so tiling changes
-  appear as one clean frame.
+  normally appear as one clean frame.
 - Input-transparent overlay, wallpaper (`_XROOTPMAP_ID`) support,
   `_NET_WM_CM_Sn` ownership (refuses to start if another compositor runs).
 
@@ -57,6 +59,7 @@ make
 | `--hold-ms=N` | max time to hold a frame for a transaction (default 50) |
 | `--background=RRGGBB` | colour when no wallpaper is set (default `202020`) |
 | `-v` | debug logging |
+| `--version` | print version |
 
 For debugging, `STREAM_VK_VALIDATION=1` enables the Khronos validation layer
 and `STREAM_VK_FORCE_COPY=1` disables direct import of window buffers.

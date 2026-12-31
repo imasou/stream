@@ -665,7 +665,8 @@ static void recreate_swapchain(struct vulkan *v)
 {
     vkDeviceWaitIdle(v->dev);
     destroy_swapchain(v);
-    create_swapchain(v);
+    if (!create_swapchain(v))
+        fail(v, "swapchain recreation", VK_ERROR_INITIALIZATION_FAILED);
 }
 
 // ------------------------------------------------------------------ import
@@ -707,7 +708,9 @@ static bool import_buffers(struct vulkan *v, const struct window *w, struct text
     bool known = modifier_plane_count(v, modifier, &planes);
     log_debug("vulkan: import 0x%x: %ux%u bpp %u, %d fd(s), modifier 0x%016llx (%s, %u plane(s))", w->id, width,
               height, bpp, nfd, (unsigned long long)modifier, known ? "supported" : "unsupported", planes);
-    if (bpp != 32 || nfd < 1 || modifier == DRM_FORMAT_MOD_INVALID || !known || planes > 4 || (int)planes > nfd)
+    // Only the first buffer is imported, so images in several planes are
+    // left to the copy path.
+    if (bpp != 32 || nfd != 1 || modifier == DRM_FORMAT_MOD_INVALID || !known || planes != 1)
         return false;
 
     VkSubresourceLayout layouts[4] = {0};
@@ -1436,10 +1439,14 @@ static void vk_output_changed(struct backend *b)
     VkBool32 ok = VK_FALSE;
     if (!create_surface(v) ||
         vkGetPhysicalDeviceSurfaceSupportKHR(v->phys, v->queue_family, v->surface, &ok) != VK_SUCCESS || !ok ||
-        !create_swapchain(v))
-        log_error("vulkan: cannot recreate the swapchain; output will freeze");
+        !create_swapchain(v)) {
+        fail(v, "swapchain recreation", VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
     bind_wallpaper(v);
 }
+
+static void vk_wallpaper_changed(struct backend *b) { bind_wallpaper((struct vulkan *)b); }
 
 static bool vk_failed(struct backend *b) { return ((struct vulkan *)b)->failed; }
 
@@ -1490,6 +1497,7 @@ struct backend *vulkan_backend_create(void)
         .release = vk_release,
         .paint = vk_paint,
         .output_changed = vk_output_changed,
+        .wallpaper_changed = vk_wallpaper_changed,
         .output_released = vk_output_released,
         .failed = vk_failed,
     };

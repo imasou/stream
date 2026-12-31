@@ -32,6 +32,7 @@ struct xrender {
     xcb_render_picture_t back_pict;
     xcb_render_picture_t wallpaper_pict;
     xcb_pixmap_t back_pixmap;
+    xcb_xfixes_region_t clip;           // damage inside one window's shape
 
     uint8_t  present_opcode;            // 0: vsync off or unavailable
     uint32_t present_eid;
@@ -70,6 +71,8 @@ static void init_present(struct xrender *x)
     log_info("xrender: vsync via Present");
 }
 
+static void create_wallpaper(struct xrender *x);
+
 static void create_output(struct xrender *x)
 {
     struct compositor *comp = x->comp;
@@ -89,6 +92,12 @@ static void create_output(struct xrender *x)
     x->back_pict = xcb_generate_id(x->c);
     xcb_render_create_picture(x->c, x->back_pict, x->back_pixmap, x->root_format, 0, NULL);
 
+    create_wallpaper(x);
+}
+
+static void create_wallpaper(struct xrender *x)
+{
+    struct compositor *comp = x->comp;
     if (comp->wallpaper) {
         uint32_t repeat = XCB_RENDER_REPEAT_NORMAL;
         x->wallpaper_pict = xcb_generate_id(x->c);
@@ -146,13 +155,18 @@ static bool xr_init(struct backend *b, struct compositor *comp)
                                        0xffff};
     if (comp->opts.vsync)
         init_present(x);
+    x->clip = xcb_generate_id(x->c);
+    xcb_xfixes_create_region(x->c, x->clip, 0, NULL);
     create_output(x);
     return true;
 }
 
 static void xr_destroy(struct backend *b)
 {
-    destroy_output((struct xrender *)b);
+    struct xrender *x = (struct xrender *)b;
+    destroy_output(x);
+    if (x->clip)
+        xcb_xfixes_destroy_region(x->c, x->clip);
     free(b);
 }
 
@@ -216,8 +230,16 @@ static void xr_paint(struct backend *b, struct window **stack, size_t n, xcb_xfi
         if (!pict)
             continue;
         uint8_t op = window_has_alpha(w) ? XCB_RENDER_PICT_OP_OVER : XCB_RENDER_PICT_OP_SRC;
+        if (w->shape) {
+            xcb_xfixes_copy_region(x->c, w->shape, x->clip);
+            xcb_xfixes_translate_region(x->c, x->clip, (int16_t)(w->x + w->border), (int16_t)(w->y + w->border));
+            xcb_xfixes_intersect_region(x->c, damage, x->clip, x->clip);
+            xcb_xfixes_set_picture_clip_region(x->c, x->back_pict, x->clip, 0, 0);
+        }
         xcb_render_composite(x->c, op, pict, XCB_NONE, x->back_pict, 0, 0, 0, 0, w->x, w->y,
                              (uint16_t)window_outer_width(w), (uint16_t)window_outer_height(w));
+        if (w->shape)
+            xcb_xfixes_set_picture_clip_region(x->c, x->back_pict, damage, 0, 0);
     }
 
     if (x->present_opcode) {
@@ -243,6 +265,13 @@ static void xr_output_changed(struct backend *b)
     create_output(x);
 }
 
+static void xr_wallpaper_changed(struct backend *b)
+{
+    struct xrender *x = (struct xrender *)b;
+    free_picture(x, &x->wallpaper_pict);
+    create_wallpaper(x);
+}
+
 static void xr_output_released(struct backend *b) { destroy_output((struct xrender *)b); }
 
 struct backend *xrender_backend_create(void)
@@ -260,6 +289,7 @@ struct backend *xrender_backend_create(void)
         .release = xr_release,
         .paint = xr_paint,
         .output_changed = xr_output_changed,
+        .wallpaper_changed = xr_wallpaper_changed,
         .output_released = xr_output_released,
         .busy = xr_busy,
         .handle_generic = xr_handle_generic,
