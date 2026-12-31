@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define STREAM_VERSION "0.1.0"
+
 bool g_verbose = false;
 
 static struct compositor g_comp;
@@ -27,6 +29,7 @@ static void usage(void)
           "  --hold-ms=N               max ms to hold a frame for a WM transaction (default 50)\n"
           "  --background=RRGGBB       colour when no wallpaper is set (default 202020)\n"
           "  -v, --verbose             debug logging\n"
+          "  --version                 print version\n"
           "  -h, --help                this help\n",
           stderr);
 }
@@ -37,6 +40,24 @@ static bool starts_with(const char *s, const char *prefix, const char **rest)
     if (strncmp(s, prefix, n) != 0)
         return false;
     *rest = s + n;
+    return true;
+}
+
+static bool parse_hold_ms(const char *s, int *out)
+{
+    char *end;
+    long n = strtol(s, &end, 10);
+    if (end == s || *end || n < 0 || n > 10000)
+        return false;
+    *out = (int)n;
+    return true;
+}
+
+static bool parse_colour(const char *s, uint32_t *out)
+{
+    if (strlen(s) != 6 || strspn(s, "0123456789abcdefABCDEF") != 6)
+        return false;
+    *out = (uint32_t)strtoul(s, NULL, 16);
     return true;
 }
 
@@ -72,11 +93,20 @@ int main(int argc, char **argv)
         } else if (strcmp(a, "--no-unredirect") == 0) {
             opts->unredirect_fullscreen = false;
         } else if (starts_with(a, "--hold-ms=", &v)) {
-            opts->hold_ms = atoi(v);
+            if (!parse_hold_ms(v, &opts->hold_ms)) {
+                usage();
+                return 2;
+            }
         } else if (starts_with(a, "--background=", &v)) {
-            opts->background = (uint32_t)strtoul(v, NULL, 16);
+            if (!parse_colour(v, &opts->background)) {
+                usage();
+                return 2;
+            }
         } else if (strcmp(a, "-v") == 0 || strcmp(a, "--verbose") == 0) {
             g_verbose = true;
+        } else if (strcmp(a, "--version") == 0) {
+            puts("stream " STREAM_VERSION);
+            return 0;
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             usage();
             return 0;
@@ -102,5 +132,5 @@ int main(int argc, char **argv)
     if (ok)
         compositor_run(&g_comp);
     compositor_finish(&g_comp);
-    return ok ? 0 : 1;
+    return ok && !g_comp.lost ? 0 : 1;
 }

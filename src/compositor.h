@@ -43,6 +43,7 @@ struct window {
     bool                pending_resize; // waiting for content after resize
     bool                content_changed;// drawn into since the last frame
     uint32_t            bypass;         // _NET_WM_BYPASS_COMPOSITOR: 1 = please unredirect, 2 = never
+    xcb_xfixes_region_t shape;          // bounding shape, window coords; XCB_NONE: a rectangle
 
     void *backend_data;                 // owned by the backend
 };
@@ -72,7 +73,7 @@ struct backend {
     // Paint `stack` (bottom→top, mapped & on-screen only). `damage` is a
     // server-side region in screen coordinates; backends may repaint more.
     void (*paint)(struct backend *b, struct window **stack, size_t n, xcb_xfixes_region_t damage);
-    // Root size, overlay window or wallpaper changed: (re)create output.
+    // Root size or overlay window changed: (re)create output.
     void (*output_changed)(struct backend *b);
     // The overlay is about to be destroyed (fullscreen unredirect): drop
     // everything that targets it. output_changed() follows on re-redirect.
@@ -85,6 +86,8 @@ struct backend {
     // The backend can no longer render (e.g. GPU device lost): the core
     // restarts with XRender.
     bool (*failed)(struct backend *b);
+    // The root background pixmap changed (only called while redirected).
+    void (*wallpaper_changed)(struct backend *b);
 };
 
 struct backend *xrender_backend_create(void);
@@ -113,6 +116,7 @@ struct compositor {
     xcb_rectangle_t *monitors;          // RandR monitors (root rect if none)
     size_t n_monitors;
     uint8_t randr_event;                // 0: no RandR
+    uint8_t shape_event;                // 0: no SHAPE
 
     struct window **stack;              // bottom → top
     size_t n_stack, cap_stack;
@@ -126,6 +130,7 @@ struct compositor {
     bool holding;
 
     volatile bool running;
+    bool lost;                          // the X connection broke: exit with an error
 };
 
 bool compositor_init(struct compositor *c);

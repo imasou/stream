@@ -1,0 +1,49 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  headless:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: stream
+
+      # The suite drives both programs. Use the branch of the same name in the
+      # other repository if there is one, so paired changes are tested together.
+      - name: Fetch glasses
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          url=https://github.com/imasou/glasses.git
+          git clone --depth 1 --branch "$BRANCH" "$url" glasses || git clone --depth 1 "$url" glasses
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            guile-3.0-dev libcairo2-dev libpango1.0-dev libvulkan-dev libxkbcommon-dev \
+            libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-dri3-dev \
+            libxcb-present-dev libxcb-randr0-dev libxcb-render0-dev libxcb-render-util0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-cursor-dev libxcb-keysyms1-dev \
+            libxcb-util-dev pkg-config python3-xlib x11-xserver-utils xterm xvfb
+
+      # Ubuntu's Nim is older than the 2.0 that glasses needs.
+      - name: Install Nim
+        run: |
+          curl -sSfLo nim.tar.xz https://nim-lang.org/download/nim-2.2.4-linux_x64.tar.xz
+          echo "791802138aaf19c8579232c50b4998ce2ae2928b791127ce5b4ef3c7af53fb46  nim.tar.xz" | sha256sum -c
+          tar -xf nim.tar.xz
+          echo "$PWD/nim-2.2.4/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test
+        working-directory: glasses
+        run: make check

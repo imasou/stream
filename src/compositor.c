@@ -147,6 +147,13 @@ bool compositor_init(struct compositor *c)
     }
     read_monitors(c);
 
+    // SHAPE: draw only inside the outline of non-rectangular windows.
+    const xcb_query_extension_reply_t *sh = xcb_get_extension_data(c->conn, &xcb_shape_id);
+    if (sh && sh->present) {
+        free(xcb_shape_query_version_reply(c->conn, xcb_shape_query_version(c->conn), NULL));
+        c->shape_event = sh->first_event;
+    }
+
     if (!acquire_cm_selection(c))
         return false;
 
@@ -358,6 +365,30 @@ static void unmap_window(struct compositor *c, struct window *w)
     release_pixmap(c, w);                   // named pixmaps outlive their window
 }
 
+// Keep a copy of a shaped window's outline, or none for a plain rectangle.
+static void set_shape(struct compositor *c, struct window *w, bool shaped)
+{
+    if (w->shape) {
+        xcb_xfixes_destroy_region(c->conn, w->shape);
+        w->shape = XCB_NONE;
+    }
+    if (shaped) {
+        w->shape = xcb_generate_id(c->conn);
+        xcb_xfixes_create_region_from_window(c->conn, w->shape, w->id, XCB_SHAPE_SK_BOUNDING);
+    }
+}
+
+static void watch_shape(struct compositor *c, struct window *w)
+{
+    if (!c->shape_event || w->input_only)
+        return;
+    xcb_shape_select_input(c->conn, w->id, 1);
+    xcb_shape_query_extents_reply_t *r =
+        xcb_shape_query_extents_reply(c->conn, xcb_shape_query_extents(c->conn, w->id), NULL);
+    set_shape(c, w, r && r->bounding_shaped);
+    free(r);
+}
+
 static void add_window(struct compositor *c, xcb_window_t id)
 {
     if (id == c->overlay || id == c->cm_owner || find(c, id))
@@ -396,6 +427,7 @@ static void add_window(struct compositor *c, xcb_window_t id)
     uint32_t pmask = XCB_EVENT_MASK_PROPERTY_CHANGE;
     xcb_change_window_attributes(c->conn, id, XCB_CW_EVENT_MASK, &pmask);
     read_bypass(c, w);
+    watch_shape(c, w);
 
     // Damage lives as long as the window (not its mapping): unmapped windows
     // report nothing, and the server frees it on destroy — no races.
@@ -419,6 +451,7 @@ static void remove_window(struct compositor *c, xcb_window_t id, bool destroyed)
         unmap_window(c, w);
     if (w->damage && !destroyed)            // reparented away: still exists
         xcb_damage_destroy(c->conn, w->damage);
+    set_shape(c, w, false);
     free(stack_remove(c, (size_t)i));
 }
 
@@ -617,6 +650,16 @@ static void handle(struct compositor *c, xcb_generic_event_t *ev)
         return;
     }
 
+    if (c->shape_event && type == c->shape_event + XCB_SHAPE_NOTIFY) {
+        xcb_shape_notify_event_t *e = (xcb_shape_notify_event_t *)ev;
+        struct window *w = find(c, e->affected_window);
+        if (w && e->shape_kind == XCB_SHAPE_SK_BOUNDING) {
+            set_shape(c, w, e->shaped);
+            damage_window_extents(c, w);
+        }
+        return;
+    }
+
     switch (type) {
     case 0: {
         xcb_generic_error_t *e = (xcb_generic_error_t *)ev;
@@ -719,9 +762,13 @@ static void handle(struct compositor *c, xcb_generic_event_t *ev)
             c->transaction_open =
                 get_card32(c, compositor_root(c), c->atom_transaction, XCB_ATOM_CARDINAL, &v) && v != 0;
         } else if (e->atom == c->atom_rootpmap || e->atom == c->atom_esetroot) {
+            // Tools often set both properties to the same pixmap.
+            const xcb_pixmap_t old = c->wallpaper;
             read_wallpaper(c);
-            if (c->backend->output_changed)
-                c->backend->output_changed(c->backend);
+            if (c->wallpaper == old)
+                break;
+            if (c->redirected && c->backend->wallpaper_changed)   // else read on re-redirect
+                c->backend->wallpaper_changed(c->backend);
             damage_all(c);
         }
         break;
@@ -805,10 +852,14 @@ void compositor_run(struct compositor *c)
         }
         if (xcb_connection_has_error(c->conn)) {
             log_error("lost connection to the X server");
+            c->lost = true;
             break;
         }
 
         update_unredirect(c);
+        // A backend can also fail outside paint(), while rebuilding output.
+        if (c->backend->failed && c->backend->failed(c->backend))
+            fall_back_to_xrender(c);
 
         int64_t now = now_ms();
         bool hold = hold_active(c, now);
